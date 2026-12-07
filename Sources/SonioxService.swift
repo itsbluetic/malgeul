@@ -5,14 +5,13 @@ final class SonioxService: NSObject, URLSessionWebSocketDelegate {
 
     func transcribe(audioData: Data, apiKey: String, language: String) async throws -> String {
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-        let task = session.webSocketTask(with: url)
+        let task = session.webSocketTask(with: authorizedRequest(url: url, apiKey: apiKey))
         task.resume()
 
         // 1. Send config
         let langHints = language == "ko" ? ["ko", "en"] : ["en", "ko"]
         let config: [String: Any] = [
-            "api_key": apiKey,
-            "model": "stt-rt-v5",
+            "model": "stt-rt-v6",
             "audio_format": "pcm_s16le",
             "sample_rate": 16000,
             "num_channels": 1,
@@ -146,8 +145,7 @@ final class SonioxStreamingSession: @unchecked Sendable {
 
             let langHints = language == "ko" ? ["ko", "en"] : ["en", "ko"]
             let config: [String: Any] = [
-                "api_key": apiKey,
-                "model": "stt-rt-v5",
+                "model": "stt-rt-v6",
                 "audio_format": "pcm_s16le",
                 "sample_rate": 16000,
                 "num_channels": 1,
@@ -160,7 +158,7 @@ final class SonioxStreamingSession: @unchecked Sendable {
             }
 
             let session = URLSession(configuration: .default)
-            let webSocketTask = session.webSocketTask(with: url)
+            let webSocketTask = session.webSocketTask(with: authorizedRequest(url: url, apiKey: apiKey))
             urlSession = session
             task = webSocketTask
             webSocketTask.resume()
@@ -386,4 +384,12 @@ final class SonioxStreamingSession: @unchecked Sendable {
             }
         }
     }
+}
+
+/// Soniox requires the API key on the WebSocket handshake (Authorization header);
+/// sending it only in the start message is refused from 2027-01-15.
+private func authorizedRequest(url: URL, apiKey: String) -> URLRequest {
+    var request = URLRequest(url: url)
+    request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+    return request
 }
