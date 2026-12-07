@@ -27,5 +27,20 @@ echo "▶ 설치: $DEST"
 pkill -x Malgeul 2>/dev/null && sleep 1 || true
 rm -rf "$DEST"
 cp -R "$APP" "$DEST"
+
+# 설치된 앱의 Soniox 모델을 기록 (scripts/check-soniox-model.py가 읽음). 실패해도 설치는 계속한다.
+record_model() {
+    local model stamp_dir="$HOME/.config/voice-recorder" tmp
+    if ! model="$(/usr/bin/python3 "$ROOT/scripts/check-soniox-model.py" --print-repo-model)"; then
+        rm -f "$stamp_dir/installed_model"  # 오래된 값을 믿지 않도록 지운다
+        return 1
+    fi
+    mkdir -p "$stamp_dir" || return 1
+    tmp="$(mktemp "$stamp_dir/installed_model.XXXXXX")" || return 1
+    printf '%s\n' "$model" > "$tmp" && mv "$tmp" "$stamp_dir/installed_model" || { rm -f "$tmp"; return 1; }
+    echo "▶ 설치 모델 기록: $model → $stamp_dir/installed_model"
+}
+record_model || echo "⚠ 설치 모델 기록에 실패했습니다 (설치는 계속)" >&2
+
 open "$DEST"
 echo "✓ 완료"

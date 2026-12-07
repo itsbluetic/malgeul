@@ -13,7 +13,9 @@ Python 전신 프로젝트 MySpeak(github.com/itsbluetic/myspeak)의 Swift 재�
 | `Malgeul.xcodeproj/` | `xcodegen generate` 산출물 (직접 수정 대신 `project.yml` 수정 후 재생성) |
 | `README.md` | 사용자용 기능·단축키·빌드·설정·권한 안내 |
 | `LICENSE` | MIT |
-| `scripts/install.sh` | Release 빌드 → Apple Development 인증서 재서명 → `/Applications` 교체 → 실행 (접근성 권한 유지) |
+| `scripts/install.sh` | Release 빌드 → Apple Development 인증서 재서명 → `/Applications` 교체 → 실행 (접근성 권한 유지), 설치 모델을 `~/.config/voice-recorder/installed_model`에 기록 |
+| `scripts/check-soniox-model.py` | Soniox 실시간 모델 월간 점검 — 새 모델 출시·현재 모델 종료 예정/삭제를 감지하면 Discord DM 알림(이상 없으면 "변경 없음"도 DM). `--dry-run`은 전송 없이 요약+메시지만 출력 (`/usr/bin/python3`, 표준 라이브러리만 사용) |
+| `scripts/install-model-check.sh` | 위 점검을 launchd로 등록(매월 1일 10시, 로그 `~/Library/Logs/malgeul-model-check.log`). 알림 중복을 막기 위해 Mac mini 한 대에서만 설치, `--uninstall`로 제거 |
 | `docs/devlog.md` | 심링크 → Obsidian `P261021_malgeul 음성인식앱/devlog.md` |
 | `docs/next-actions.md` | 심링크 → Obsidian `P261021_malgeul 음성인식앱/next-actions.md` |
 
