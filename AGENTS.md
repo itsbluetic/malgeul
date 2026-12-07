@@ -35,6 +35,8 @@ Python 전신 프로젝트 MySpeak(github.com/itsbluetic/myspeak)의 Swift 재�
   - 설치·실행: `./scripts/install.sh` (전사 지연은 로그의 `transcribe ready mode=... elapsed=...ms`로 확인)
   - 실행 후 메뉴바 아이콘 확인 → `⌃⌥` 녹음/전사/붙여넣기, `⌥L` 언어 전환, `Esc` 취소.
 - 마이크·접근성(손쉬운 사용) 권한이 필요. ad-hoc 서명으로 재빌드하면 권한이 풀리므로 `scripts/install.sh`(고정 인증서 서명) 사용.
+- 새 Mac에서 서명이 막히면: 인증서가 `CSSMERR_TP_NOT_TRUSTED`면 애플 WWDR G3 중간 인증서(`AppleWWDRCAG3.cer`)를 로그인 키체인에 import하고, SSH 등 확인 창을 못 띄우는 터미널에서 `errSecInternalComponent`면 사용자가 `security set-key-partition-list -S apple-tool:,apple:,codesign: -s -t private ~/Library/Keychains/login.keychain-db`를 실행(로그인 비밀번호 입력)한다. 손쉬운 사용은 앱 실행 후 켰다면 앱을 재시작해야 반영된다.
+- 변경 이유는 `git log`(파일별 `git log -- <경로>`), 코드 밖 결정·조사·실험은 `docs/devlog.md`에서 찾는다.
 
 ### Common Patterns
 - 각 기능은 `final class` 단일 책임 매니저(Config/Hotkey/Audio/Soniox/Sound)로 분리, `StatusBarController`가 조율.
