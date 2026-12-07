@@ -236,6 +236,26 @@ final class StatusBarController: NSObject {
             apiKey: configManager.config.sonioxApiKey,
             language: configManager.config.language
         )
+        // Hop to main so log writes don't interleave with the main-thread writer
+        session.onLog = { [weak self] message in
+            DispatchQueue.main.async { self?.log(message) }
+        }
+        session.onFailure = { [weak self, weak session] error in
+            guard let self, let session,
+                  self.streamingSession === session, self.audioRecorder.isRecording else { return }
+            self.audioRecorder.cancelRecording()
+            self.clearStreamingSession()?.cancel()
+            self.soundManager.playError()
+            self.setStatusTitle("⚠️")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                // Only clear the warning; don't overwrite a newer status like ⏳
+                guard let self, !self.audioRecorder.isRecording,
+                      self.statusItem.button?.title.hasPrefix("⚠️") == true else { return }
+                self.updateStatusTitle()
+            }
+            self.showNotification(title: "음성 인식", body: "서버 연결이 끊겼습니다. 다시 녹음해 주세요.")
+            self.log("recording aborted: stream disconnected — \(error.localizedDescription)")
+        }
         session.start()
         streamingSession = session
         audioRecorder.onAudioChunk = { [weak session] chunk in

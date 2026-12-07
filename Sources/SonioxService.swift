@@ -110,6 +110,12 @@ final class SonioxStreamingSession: @unchecked Sendable {
     private let language: String
     private let queue = DispatchQueue(label: "com.anmen.malgeul.soniox-stream")
 
+    /// Called once on the main queue when the connection fails before `finish()` (while recording).
+    /// Set before `start()`.
+    var onFailure: ((Error) -> Void)?
+    /// Diagnostic log lines (called on the session queue). Set before `start()`.
+    var onLog: ((String) -> Void)?
+
     // Queue-confined state
     private var urlSession: URLSession?
     private var task: URLSessionWebSocketTask?
@@ -122,6 +128,9 @@ final class SonioxStreamingSession: @unchecked Sendable {
     private var finalTokens: [String] = []
     private var failure: StreamingError?
     private var continuation: CheckedContinuation<String, Error>?
+    private var startTime: Date?
+    private var sentBytes = 0
+    private var didLogFirstResponse = false
 
     init(apiKey: String, language: String) {
         self.apiKey = apiKey
@@ -132,6 +141,8 @@ final class SonioxStreamingSession: @unchecked Sendable {
     func start() {
         queue.async { [self] in
             guard task == nil, !isClosed else { return }
+            startTime = Date()
+            onLog?("stream start")
 
             let langHints = language == "ko" ? ["ko", "en"] : ["en", "ko"]
             let config: [String: Any] = [
@@ -227,9 +238,10 @@ final class SonioxStreamingSession: @unchecked Sendable {
             self.queue.async {
                 self.isSending = false
                 if let error {
-                    self.fail(.connectionFailed(error.localizedDescription))
+                    self.fail(.connectionFailed(error.localizedDescription), underlying: error)
                     return
                 }
+                if case .data(let sent) = message { self.sentBytes += sent.count }
                 self.pumpSend()
             }
         }
@@ -243,6 +255,10 @@ final class SonioxStreamingSession: @unchecked Sendable {
                 guard !self.isClosed else { return }
                 switch result {
                 case .success(let message):
+                    if !self.didLogFirstResponse {
+                        self.didLogFirstResponse = true
+                        self.onLog?("stream first response after=\(self.elapsedMilliseconds())ms")
+                    }
                     if case .string(let text) = message {
                         self.handle(text: text)
                     }
@@ -250,7 +266,7 @@ final class SonioxStreamingSession: @unchecked Sendable {
                         self.receiveNext()
                     }
                 case .failure(let error):
-                    self.fail(.connectionFailed(error.localizedDescription))
+                    self.fail(.connectionFailed(error.localizedDescription), underlying: error)
                 }
             }
         }
@@ -281,6 +297,7 @@ final class SonioxStreamingSession: @unchecked Sendable {
 
         if let isFinished = response["finished"] as? Bool, isFinished {
             isServerFinished = true
+            onLog?("stream finished after=\(elapsedString()) sentBytes=\(sentBytes)")
             let result = finalTokens.joined()
             if let cont = continuation {
                 continuation = nil
@@ -290,9 +307,15 @@ final class SonioxStreamingSession: @unchecked Sendable {
         }
     }
 
-    private func fail(_ error: StreamingError) {
+    private func fail(_ error: StreamingError, underlying: Error? = nil) {
         guard !isClosed, !isServerFinished else { return }
-        if failure == nil { failure = error }
+        let isFirstFailure = failure == nil
+        if isFirstFailure {
+            failure = error
+            logFailure(error, underlying: underlying)
+        }
+        // Report immediately only while recording (before finish()); later failures surface via finish().
+        let notify = isFirstFailure && !isFinishing && continuation == nil
         if let cont = continuation {
             continuation = nil
             cont.resume(throwing: failure ?? error)
@@ -301,6 +324,36 @@ final class SonioxStreamingSession: @unchecked Sendable {
             close()
         }
         // Without a waiting continuation the error is kept and reported by finish().
+
+        if notify {
+            switch error {
+            case .connectionFailed, .server:
+                let callback = onFailure
+                DispatchQueue.main.async { callback?(error) }
+            case .timeout, .closed:
+                break
+            }
+        }
+    }
+
+    private func elapsedMilliseconds() -> Int {
+        Int((startTime.map { Date().timeIntervalSince($0) } ?? 0) * 1000)
+    }
+
+    private func elapsedString() -> String {
+        String(format: "%.1fs", startTime.map { Date().timeIntervalSince($0) } ?? 0)
+    }
+
+    private func logFailure(_ error: StreamingError, underlying: Error?) {
+        let phase = isFinishing ? "finishing" : "recording"
+        let detail: String
+        if case .server(let message) = error {
+            detail = "server \(message)"
+        } else {
+            let nsError = (underlying ?? error) as NSError
+            detail = "\(nsError.domain) \(nsError.code) \(nsError.localizedDescription)"
+        }
+        onLog?("stream failed after=\(elapsedString()) sentBytes=\(sentBytes) phase=\(phase) error=\(detail)")
     }
 
     private func close() {
