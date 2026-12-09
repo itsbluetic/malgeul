@@ -19,20 +19,44 @@ final class SonioxService: NSObject, URLSessionWebSocketDelegate {
         ]
         let configData = try JSONSerialization.data(withJSONObject: config)
         let configString = String(data: configData, encoding: .utf8)!
-        try await task.send(.string(configString))
+        // A failed audio send never ends in success: the server may have sent an error frame (e.g. 402)
+        // just before closing, so only that frame is awaited for a short grace period below.
+        // If only the finish frame failed, all audio arrived and a `finished` response still counts.
+        var sendError: Error?
+        var onlyFinishFrameFailed = false
+        do {
+            try await task.send(.string(configString))
 
-        // 2. Send audio data in chunks
-        let chunkSize = 32000 // ~1 second of 16kHz 16-bit mono
-        var offset = 0
-        while offset < audioData.count {
-            let end = min(offset + chunkSize, audioData.count)
-            let chunk = audioData.subdata(in: offset..<end)
-            try await task.send(.data(chunk))
-            offset = end
+            // 2. Send audio data in chunks
+            let chunkSize = 32000 // ~1 second of 16kHz 16-bit mono
+            var offset = 0
+            while offset < audioData.count {
+                let end = min(offset + chunkSize, audioData.count)
+                let chunk = audioData.subdata(in: offset..<end)
+                try await task.send(.data(chunk))
+                offset = end
+            }
+        } catch {
+            sendError = error
         }
 
         // 3. Send finish signal (empty string)
-        try await task.send(.string(""))
+        if sendError == nil {
+            do {
+                try await task.send(.string(""))
+            } catch {
+                sendError = error
+                onlyFinishFrameFailed = true
+            }
+        }
+
+        // After a send failure, give the receive side a bounded grace period: cancelling the socket
+        // ends the pending receive, which then reports the send error.
+        let graceTimer: Task<Void, Never>? = sendError == nil ? nil : Task {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            task.cancel(with: .normalClosure, reason: nil)
+        }
+        defer { graceTimer?.cancel() }
 
         // 4. Receive responses and collect final tokens
         var finalTokens: [String] = []
@@ -43,7 +67,17 @@ final class SonioxService: NSObject, URLSessionWebSocketDelegate {
             do {
                 message = try await task.receive()
             } catch {
-                // Connection closed by server
+                // Connection closed by server (a 402 on the handshake means the balance is gone)
+                if isBalanceExhaustedResponse(task.response) {
+                    task.cancel(with: .normalClosure, reason: nil)
+                    session.invalidateAndCancel()
+                    throw SonioxStreamingSession.StreamingError.balanceExhausted(errorType: nil, message: nil)
+                }
+                if let sendError {
+                    task.cancel(with: .normalClosure, reason: nil)
+                    session.invalidateAndCancel()
+                    throw sendError
+                }
                 break
             }
 
@@ -51,6 +85,18 @@ final class SonioxService: NSObject, URLSessionWebSocketDelegate {
             case .string(let text):
                 guard let data = text.data(using: .utf8),
                       let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continue
+                }
+
+                if let exhausted = balanceExhaustedError(from: response) {
+                    task.cancel(with: .normalClosure, reason: nil)
+                    session.invalidateAndCancel()
+                    throw exhausted
+                }
+
+                // After a failed audio send, other frames are ignored during the grace period; the outcome is
+                // a 402 or, when the grace period ends or the receive fails, the send error
+                if sendError != nil, !onlyFinishFrameFailed {
                     continue
                 }
 
@@ -104,6 +150,7 @@ final class SonioxStreamingSession: @unchecked Sendable {
     private let url = URL(string: "wss://stt-rt.soniox.com/transcribe-websocket")!
     private let chunkBytes = 3200 // ~100ms of 16kHz 16-bit mono
     private let finishTimeout: TimeInterval = 15
+    private let sendFailureGrace: TimeInterval = 1
 
     private let apiKey: String
     private let language: String
@@ -121,6 +168,9 @@ final class SonioxStreamingSession: @unchecked Sendable {
     private var pendingAudio = Data()
     private var outbox: [URLSessionWebSocketTask.Message] = []
     private var isSending = false
+    private var sendFailure: Error?
+    /// The failed send was the finish frame: all audio was sent, so a `finished` response still succeeds.
+    private var sendFailedOnFinishFrameOnly = false
     private var isFinishing = false
     private var isClosed = false
     private var isServerFinished = false
@@ -207,7 +257,9 @@ final class SonioxStreamingSession: @unchecked Sendable {
                 pumpSend()
 
                 queue.asyncAfter(deadline: .now() + finishTimeout) { [weak self] in
-                    self?.fail(.timeout)
+                    // After a send failure the grace timer decides the outcome (402 or the send error)
+                    guard let self, self.sendFailure == nil else { return }
+                    self.fail(.timeout)
                 }
             }
         }
@@ -216,19 +268,34 @@ final class SonioxStreamingSession: @unchecked Sendable {
     /// Closes the socket immediately and discards everything.
     func cancel() {
         queue.async { [self] in
-            failure = failure ?? .closed
-            if let cont = continuation {
-                continuation = nil
-                cont.resume(throwing: StreamingError.closed)
-            }
-            close()
+            cancelOnQueue()
+        }
+    }
+
+    /// Cancels like `cancel()` and returns the failure recorded before it, atomically on the session queue,
+    /// so a 402 handled concurrently is either returned here or not recorded at all.
+    /// Safe from the main queue: the session queue never waits on the main queue.
+    func cancelReturningFailure() -> StreamingError? {
+        queue.sync {
+            let recorded = failure
+            cancelOnQueue()
+            return recorded
         }
     }
 
     // MARK: - Private (queue-confined)
 
+    private func cancelOnQueue() {
+        failure = failure ?? .closed
+        if let cont = continuation {
+            continuation = nil
+            cont.resume(throwing: StreamingError.closed)
+        }
+        close()
+    }
+
     private func pumpSend() {
-        guard !isSending, !isClosed, failure == nil, let task, !outbox.isEmpty else { return }
+        guard !isSending, !isClosed, failure == nil, sendFailure == nil, let task, !outbox.isEmpty else { return }
         let message = outbox.removeFirst()
         isSending = true
         task.send(message) { [weak self] error in
@@ -236,7 +303,9 @@ final class SonioxStreamingSession: @unchecked Sendable {
             self.queue.async {
                 self.isSending = false
                 if let error {
-                    self.fail(.connectionFailed(error.localizedDescription), underlying: error)
+                    var isFinishFrame = false
+                    if case .string(let text) = message, text.isEmpty { isFinishFrame = true }
+                    self.sendFailed(error, isFinishFrame: isFinishFrame)
                     return
                 }
                 if case .data(let sent) = message { self.sentBytes += sent.count }
@@ -264,7 +333,7 @@ final class SonioxStreamingSession: @unchecked Sendable {
                         self.receiveNext()
                     }
                 case .failure(let error):
-                    self.fail(.connectionFailed(error.localizedDescription), underlying: error)
+                    self.failFromTransport(error)
                 }
             }
         }
@@ -276,10 +345,22 @@ final class SonioxStreamingSession: @unchecked Sendable {
             return
         }
 
+        // During the send-failure grace period only a 402 decides the outcome; other frames are ignored
+        // (the grace timer or a receive failure reports the send error). If only the finish frame failed,
+        // tokens and `finished` are still processed so the transcript succeeds.
+        if sendFailure != nil, balanceExhaustedError(from: response) == nil {
+            let isErrorFrame = response["error_code"] != nil || response["error_message"] != nil
+            guard sendFailedOnFinishFrameOnly, !isErrorFrame else { return }
+        }
+
         if response["error_code"] != nil || response["error_message"] != nil {
             let code = response["error_code"].map { "\($0)" } ?? "-"
             let message = response["error_message"] as? String ?? ""
-            fail(.server("\(code) \(message)"))
+            if let exhausted = balanceExhaustedError(from: response) {
+                fail(exhausted)
+            } else {
+                fail(.server("\(code) \(message)"))
+            }
             return
         }
 
@@ -305,6 +386,39 @@ final class SonioxStreamingSession: @unchecked Sendable {
         }
     }
 
+    /// Transport errors: an HTTP 402 on the handshake also means the balance is exhausted.
+    /// After a send failure, any other transport error reports the original send error.
+    private func failFromTransport(_ error: Error) {
+        if isBalanceExhaustedResponse(task?.response) {
+            fail(.balanceExhausted(errorType: nil, message: nil), underlying: error)
+        } else if let sendFailure {
+            failWithSendError(sendFailure)
+        } else {
+            fail(.connectionFailed(error.localizedDescription), underlying: error)
+        }
+    }
+
+    private func failWithSendError(_ error: Error) {
+        fail(.connectionFailed(error.localizedDescription), underlying: error)
+    }
+
+    /// A failed send stops sending. For a short grace period only a 402 error frame (the server may have
+    /// sent one just before closing) or, if only the finish frame failed, a `finished` response decides
+    /// the outcome; otherwise the end of the grace period or a receive failure reports the send error.
+    private func sendFailed(_ error: Error, isFinishFrame: Bool) {
+        if isBalanceExhaustedResponse(task?.response) {
+            failFromTransport(error)
+            return
+        }
+        guard sendFailure == nil else { return }
+        sendFailure = error
+        sendFailedOnFinishFrameOnly = isFinishFrame
+        queue.asyncAfter(deadline: .now() + sendFailureGrace) { [weak self] in
+            guard let self, self.failure == nil else { return }
+            self.failWithSendError(error)
+        }
+    }
+
     private func fail(_ error: StreamingError, underlying: Error? = nil) {
         guard !isClosed, !isServerFinished else { return }
         let isFirstFailure = failure == nil
@@ -325,7 +439,7 @@ final class SonioxStreamingSession: @unchecked Sendable {
 
         if notify {
             switch error {
-            case .connectionFailed, .server:
+            case .connectionFailed, .server, .balanceExhausted:
                 let callback = onFailure
                 DispatchQueue.main.async { callback?(error) }
             case .timeout, .closed:
@@ -347,6 +461,8 @@ final class SonioxStreamingSession: @unchecked Sendable {
         let detail: String
         if case .server(let message) = error {
             detail = "server \(message)"
+        } else if case .balanceExhausted(let errorType, let message) = error {
+            detail = "server 402 \(errorType ?? "-") \(message ?? "") (Soniox 잔액/한도 소진)"
         } else {
             let nsError = (underlying ?? error) as NSError
             detail = "\(nsError.domain) \(nsError.code) \(nsError.localizedDescription)"
@@ -368,6 +484,8 @@ final class SonioxStreamingSession: @unchecked Sendable {
     enum StreamingError: LocalizedError {
         case connectionFailed(String)
         case server(String)
+        /// HTTP 402: balance exhausted or a monthly budget cap (told apart by `error_type`).
+        case balanceExhausted(errorType: String?, message: String?)
         case timeout
         case closed
 
@@ -377,11 +495,40 @@ final class SonioxStreamingSession: @unchecked Sendable {
                 return "음성 인식 서버 연결에 실패했습니다: \(detail)"
             case .server(let detail):
                 return "음성 인식 서버 오류: \(detail)"
+            case .balanceExhausted:
+                if isMonthlyBudgetLimit {
+                    return "Soniox 월간 사용 한도를 초과했습니다. console.soniox.com에서 한도를 올려 주세요."
+                }
+                if isBalanceLimitKindUnknown {
+                    return "Soniox 잔액 또는 월간 한도가 소진되었습니다. console.soniox.com에서 확인해 주세요."
+                }
+                return "Soniox 잔액이 바닥났습니다. console.soniox.com에서 충전해 주세요."
             case .timeout:
                 return "음성 인식 응답 시간이 초과되었습니다."
             case .closed:
                 return "음성 인식 세션이 종료되었습니다."
             }
+        }
+
+        /// True when a 402 means a monthly budget cap (`*_monthly_budget_exhausted`), not an empty balance.
+        /// Falls back to the server message when `error_type` is missing.
+        var isMonthlyBudgetLimit: Bool {
+            guard case .balanceExhausted(let errorType, let message) = self else { return false }
+            let text = (errorType ?? message ?? "").lowercased()
+            return text.contains("monthly") || text.contains("budget")
+        }
+
+        /// True for a 402 without `error_type` or `error_message` (e.g. an HTTP 402 on the handshake):
+        /// it can't be told whether the balance or a monthly budget ran out.
+        var isBalanceLimitKindUnknown: Bool {
+            guard case .balanceExhausted(let errorType, let message) = self else { return false }
+            return (errorType ?? "").isEmpty && (message ?? "").isEmpty
+        }
+
+        /// Server-provided `error_message` of a 402, if any.
+        var serverMessage: String? {
+            if case .balanceExhausted(_, let message) = self { return message }
+            return nil
         }
     }
 }
@@ -392,4 +539,26 @@ private func authorizedRequest(url: URL, apiKey: String) -> URLRequest {
     var request = URLRequest(url: url)
     request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
     return request
+}
+
+/// `error_code` arrives as a number or a string depending on the path. Only exactly 402 counts.
+private func isBalanceExhaustedCode(_ code: Any?) -> Bool {
+    switch code {
+    case let number as NSNumber: return number.stringValue == "402"
+    case let text as String: return text == "402"
+    default: return false
+    }
+}
+
+/// Builds the 402 error (with `error_type` / `error_message`) from a server error frame, or nil if it isn't a 402.
+private func balanceExhaustedError(from response: [String: Any]) -> SonioxStreamingSession.StreamingError? {
+    guard isBalanceExhaustedCode(response["error_code"]) else { return nil }
+    return .balanceExhausted(
+        errorType: response["error_type"] as? String,
+        message: response["error_message"] as? String
+    )
+}
+
+private func isBalanceExhaustedResponse(_ response: URLResponse?) -> Bool {
+    (response as? HTTPURLResponse)?.statusCode == 402
 }

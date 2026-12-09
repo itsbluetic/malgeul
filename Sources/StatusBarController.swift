@@ -13,6 +13,12 @@ final class StatusBarController: NSObject {
     private var streamingSession: SonioxStreamingSession?
     private var transcriptionHistory: [String] = []
     private var cancellables = Set<AnyCancellable>()
+    /// Soniox balance ran out; keeps 💸 in the menu bar until the next recording starts.
+    private var balanceExhausted = false
+    /// The last 402 shown; picks the menu item wording (top up vs. monthly limit vs. unknown).
+    private var lastBalanceError: SonioxStreamingSession.StreamingError?
+    /// Bumped on every recording start; late transcription results from older recordings must not touch the icon.
+    private var recordingGeneration = 0
 
     private let langBadge: [String: String] = ["ko": "KR", "en": "EN"]
     private let langNames: [String: String] = ["ko": "한국어", "en": "English"]
@@ -40,7 +46,7 @@ final class StatusBarController: NSObject {
 
     private func updateStatusTitle() {
         let badge = langBadge[configManager.config.language] ?? configManager.config.language.uppercased()
-        statusItem.button?.title = "🎤\(badge)"
+        statusItem.button?.title = "\(balanceExhausted ? "💸" : "🎤")\(badge)"
     }
 
     private func setStatusTitle(_ emoji: String) {
@@ -66,6 +72,24 @@ final class StatusBarController: NSObject {
         )
         recordItem.target = self
         menu.addItem(recordItem)
+
+        if balanceExhausted {
+            let topUpTitle: String
+            if lastBalanceError?.isMonthlyBudgetLimit == true {
+                topUpTitle = "💸 Soniox 사용 한도 확인하기…"
+            } else if lastBalanceError?.isBalanceLimitKindUnknown ?? true {
+                topUpTitle = "💸 Soniox 잔액·한도 확인 필요 — console.soniox.com"
+            } else {
+                topUpTitle = "💸 Soniox 잔액 충전하기…"
+            }
+            let topUpItem = NSMenuItem(
+                title: topUpTitle,
+                action: #selector(openSonioxConsole),
+                keyEquivalent: ""
+            )
+            topUpItem.target = self
+            menu.addItem(topUpItem)
+        }
 
         menu.addItem(.separator())
 
@@ -245,11 +269,17 @@ final class StatusBarController: NSObject {
                   self.streamingSession === session, self.audioRecorder.isRecording else { return }
             self.audioRecorder.cancelRecording()
             self.clearStreamingSession()?.cancel()
+            if let exhausted = self.balanceExhaustedError(error) {
+                self.showBalanceExhausted(exhausted, generation: self.recordingGeneration)
+                self.log("recording aborted: Soniox balance exhausted — \(error.localizedDescription)")
+                return
+            }
             self.soundManager.playError()
             self.setStatusTitle("⚠️")
+            let generation = self.recordingGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                // Only clear the warning; don't overwrite a newer status like ⏳
-                guard let self, !self.audioRecorder.isRecording,
+                // Only clear this recording's warning; don't overwrite a newer status like ⏳ or a newer ⚠️
+                guard let self, generation == self.recordingGeneration, !self.audioRecorder.isRecording,
                       self.statusItem.button?.title.hasPrefix("⚠️") == true else { return }
                 self.updateStatusTitle()
             }
@@ -264,11 +294,59 @@ final class StatusBarController: NSObject {
 
         do {
             try audioRecorder.startRecording()
+            recordingGeneration += 1
+            balanceExhausted = false
+            lastBalanceError = nil
             setStatusTitle("🔴")
+            buildMenu()
             soundManager.playRecordStart()
         } catch {
             clearStreamingSession()?.cancel()
             showNotification(title: "오디오 오류", body: error.localizedDescription)
+        }
+    }
+
+    private func balanceExhaustedError(_ error: Error) -> SonioxStreamingSession.StreamingError? {
+        if let streamingError = error as? SonioxStreamingSession.StreamingError,
+           case .balanceExhausted = streamingError {
+            return streamingError
+        }
+        return nil
+    }
+
+    /// Shows 💸 (kept until the next recording starts), the notification and the top-up menu item.
+    /// If a newer recording has started since `generation`, only the notification is shown;
+    /// the icon and flag belong to the newer recording.
+    private func showBalanceExhausted(_ error: SonioxStreamingSession.StreamingError, generation: Int) {
+        let isCurrent = generation == recordingGeneration
+        if isCurrent {
+            balanceExhausted = true
+            lastBalanceError = error
+            soundManager.playError()
+            updateStatusTitle()
+            buildMenu()
+        }
+        let title: String
+        var body: String
+        if error.isMonthlyBudgetLimit {
+            title = "Soniox 월간 한도 초과"
+            body = "월간 사용 한도 초과 — console.soniox.com에서 한도를 올리거나 다음 달까지 기다려 주세요."
+        } else if error.isBalanceLimitKindUnknown {
+            title = "Soniox 잔액·한도 소진"
+            body = "console.soniox.com에서 잔액과 월간 사용 한도를 확인해 주세요."
+        } else {
+            title = "Soniox 잔액 소진"
+            body = "console.soniox.com에서 충전하거나 자동 충전(autopay)을 켜 주세요."
+        }
+        if let serverMessage = error.serverMessage, !serverMessage.isEmpty {
+            body += "\n\(String(serverMessage.prefix(120)))"
+        }
+        showNotification(title: title, body: body)
+    }
+
+    @objc private func openSonioxConsole() {
+        if let url = URL(string: "https://console.soniox.com") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -287,10 +365,17 @@ final class StatusBarController: NSObject {
         let stopTime = Date()
         let audioData = audioRecorder.stopRecording()
         let session = clearStreamingSession()
+        let generation = recordingGeneration
 
         guard !audioData.isEmpty else {
-            session?.cancel()
-            updateStatusTitle()
+            // A 402 the session already recorded must still surface even though nothing is transcribed
+            let recorded = session?.cancelReturningFailure()
+            if let recorded, let exhausted = balanceExhaustedError(recorded) {
+                showBalanceExhausted(exhausted, generation: generation)
+                log("recording stopped empty: Soniox balance exhausted")
+            } else {
+                updateStatusTitle()
+            }
             return
         }
 
@@ -303,7 +388,8 @@ final class StatusBarController: NSObject {
                 session: session,
                 apiKey: apiKey,
                 language: language,
-                stopTime: stopTime
+                stopTime: stopTime,
+                generation: generation
             )
         }
     }
@@ -324,7 +410,8 @@ final class StatusBarController: NSObject {
         session: SonioxStreamingSession?,
         apiKey: String,
         language: String,
-        stopTime: Date
+        stopTime: Date,
+        generation: Int
     ) async {
         do {
             var text: String?
@@ -334,6 +421,8 @@ final class StatusBarController: NSObject {
                     text = try await session.finish()
                     mode = "streaming"
                 } catch {
+                    // No point retrying through the fallback when the account has no balance
+                    if balanceExhaustedError(error) != nil { throw error }
                     log("streaming failed, using fallback: \(error.localizedDescription)")
                 }
             }
@@ -350,12 +439,16 @@ final class StatusBarController: NSObject {
             let trimmed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
             await MainActor.run {
+                // A newer recording owns the status icon now; late results only do their paste/clipboard work
+                let isCurrent = generation == recordingGeneration
                 if !trimmed.isEmpty {
                     // Add to history
                     transcriptionHistory.insert(trimmed, at: 0)
                     if transcriptionHistory.count > 10 {
                         transcriptionHistory = Array(transcriptionHistory.prefix(10))
                     }
+                    // Rebuild now so the history items' tags match the array, whatever the generation
+                    buildMenu()
 
                     // Copy to clipboard
                     NSPasteboard.general.clearContents()
@@ -370,24 +463,32 @@ final class StatusBarController: NSObject {
 
                     soundManager.playTranscribeComplete()
 
-                    // Show checkmark then revert
-                    setStatusTitle("✅")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                        self?.updateStatusTitle()
-                        self?.buildMenu()
+                    // Show checkmark then revert (updateStatusTitle returns to 💸 while the balance flag is set)
+                    if isCurrent {
+                        setStatusTitle("✅")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                            guard let self, generation == self.recordingGeneration else { return }
+                            self.updateStatusTitle()
+                            self.buildMenu()
+                        }
                     }
                 } else {
                     showNotification(title: "음성 인식", body: "인식된 텍스트가 없습니다.")
-                    updateStatusTitle()
+                    if isCurrent { updateStatusTitle() }
                     buildMenu()
                 }
             }
         } catch {
+            if let exhausted = balanceExhaustedError(error) {
+                log("transcribe aborted: Soniox balance exhausted")
+                await MainActor.run { showBalanceExhausted(exhausted, generation: generation) }
+                return
+            }
             await MainActor.run {
                 soundManager.playError()
                 let message = String(error.localizedDescription.prefix(160))
                 showNotification(title: "오류", body: message)
-                updateStatusTitle()
+                if generation == recordingGeneration { updateStatusTitle() }
                 buildMenu()
             }
         }
