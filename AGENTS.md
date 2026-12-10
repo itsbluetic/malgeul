@@ -47,7 +47,8 @@ Python 전신 프로젝트 MySpeak(github.com/itsbluetic/myspeak)의 Swift 재�
 ## Dependencies
 
 ### External
-- Soniox real-time STT — `wss://stt-rt.soniox.com/transcribe-websocket`, 모델 `stt-rt-v5`
+- Gemini Live STT(기본 엔진) — `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`, 모델 `gemini-3.5-transcribe-live`, 키는 `x-goog-api-key` 헤더 (config `gemini_api_key` 또는 `~/.config/gemini_api_key`)
+- Soniox real-time STT — `wss://stt-rt.soniox.com/transcribe-websocket`, 모델 `stt-rt-v6`
 - Apple 프레임워크: AppKit, SwiftUI, AVFoundation, CoreGraphics(CGEvent tap), UserNotifications
 - 빌드 도구: XcodeGen ≥ 2.35, Xcode 15+
 

@@ -15,6 +15,8 @@ Malgeul 앱의 모든 Swift 소스와 번들 메타데이터. 단일 앱 타깃(
 | `HotkeyManager.swift` | `CGEvent.tapCreate` 기반 글로벌 단축키 (실패 시 listen-only tap 폴백), `"alt+s"`·수정키 전용 `"ctrl+alt"`(뗄 때 토글) 파싱, 매칭 키 입력은 삼킴, 접근성 권한 체크. 로그 `/tmp/malgeul.log` |
 | `AudioRecorder.swift` | `AVAudioEngine` 입력 탭 → 16kHz mono Int16 PCM 변환, `onAudioChunk`로 스트리밍 + 폴백용 전체 누적 |
 | `SonioxService.swift` | `SonioxStreamingSession`: 녹음 시작 시 WebSocket 연결, 100ms 단위 순차 실시간 전송, 종료 시 `""` → final 토큰 수집. 실패 시 폴백용 일괄 `transcribe(audioData:)` 유지 |
+| `TranscriptionEngine.swift` | `STTEngine`(gemini/soniox) 선택값과 엔진 공통 녹음 세션 프로토콜 `TranscriptionStreamingSession`(start/append/finish/cancel/onFailure/onLog) |
+| `GeminiLiveSession.swift` | Gemini Live(`gemini-3.5-transcribe-live`) 실시간 전사. setup → `setupComplete` 뒤 오디오 → `audioStreamEnd`, 끝 신호 뒤 완료 플래그(`generationComplete`) + 0.3초 유예 또는 짧은 무응답으로 완료, 발화가 감지됐는데 확정 전사가 없으면 실패. 실패해도 녹음은 계속하고 `finish()`에서 오류 → Soniox 일괄 폴백 |
 | `ConfigManager.swift` | `AppConfig`(Codable, snake_case 키) 로드/저장, `~/.config/voice-recorder/config.json` |
 | `SoundManager.swift` | 시스템 사운드(Tink/Pop/Glass/Funk/Basso) 피드백 |
 | `Info.plist` | `LSUIElement=true`(Dock 숨김), 마이크·AppleEvents 사용 설명 |
@@ -39,7 +41,7 @@ Malgeul 앱의 모든 Swift 소스와 번들 메타데이터. 단일 앱 타깃(
 ## Dependencies
 
 ### Internal
-- `StatusBarController` → `ConfigManager`, `HotkeyManager`, `AudioRecorder`, `SonioxService`, `SoundManager`
+- `StatusBarController` → `ConfigManager`, `HotkeyManager`, `AudioRecorder`, `GeminiLiveSession`·`SonioxStreamingSession`(`TranscriptionStreamingSession`), `SonioxService`(일괄 폴백), `SoundManager`
 
 ### External
 - AppKit, SwiftUI, AVFoundation, CoreGraphics, UserNotifications, Foundation(URLSessionWebSocketTask)

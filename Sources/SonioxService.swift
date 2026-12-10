@@ -8,6 +8,20 @@ final class SonioxService: NSObject, URLSessionWebSocketDelegate {
         let task = session.webSocketTask(with: authorizedRequest(url: url, apiKey: apiKey))
         task.resume()
 
+        // Overall deadline even when every send succeeds: the server may never send `finished`.
+        // Measured 2026-12-10: the batch takes about real time (64s of audio → 56s, 9s → 6s),
+        // so the limit scales with the audio length instead of a fixed cap.
+        let audioSeconds = Double(audioData.count) / 32000
+        let deadlineSeconds = max(20, audioSeconds * 1.5 + 15)
+        let deadline = DeadlineFlag()
+        let deadlineTimer = Task {
+            try? await Task.sleep(nanoseconds: UInt64(deadlineSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            deadline.fire()
+            task.cancel(with: .normalClosure, reason: nil)
+        }
+        defer { deadlineTimer.cancel() }
+
         // 1. Send config
         let langHints = language == "ko" ? ["ko", "en"] : ["en", "ko"]
         let config: [String: Any] = [
@@ -67,18 +81,23 @@ final class SonioxService: NSObject, URLSessionWebSocketDelegate {
             do {
                 message = try await task.receive()
             } catch {
+                if deadline.hasFired {
+                    session.invalidateAndCancel()
+                    throw SonioxStreamingSession.StreamingError.timeout
+                }
                 // Connection closed by server (a 402 on the handshake means the balance is gone)
                 if isBalanceExhaustedResponse(task.response) {
                     task.cancel(with: .normalClosure, reason: nil)
                     session.invalidateAndCancel()
                     throw SonioxStreamingSession.StreamingError.balanceExhausted(errorType: nil, message: nil)
                 }
+                task.cancel(with: .normalClosure, reason: nil)
+                session.invalidateAndCancel()
                 if let sendError {
-                    task.cancel(with: .normalClosure, reason: nil)
-                    session.invalidateAndCancel()
                     throw sendError
                 }
-                break
+                // The connection ended without `finished`: the transcript is incomplete, never a success
+                throw SonioxStreamingSession.StreamingError.connectionFailed(error.localizedDescription)
             }
 
             switch message {
@@ -98,6 +117,15 @@ final class SonioxService: NSObject, URLSessionWebSocketDelegate {
                 // a 402 or, when the grace period ends or the receive fails, the send error
                 if sendError != nil, !onlyFinishFrameFailed {
                     continue
+                }
+
+                // Any other error frame fails the batch transcription (tokens received so far are incomplete)
+                if response["error_code"] != nil || response["error_message"] != nil {
+                    let code = response["error_code"].map { "\($0)" } ?? "-"
+                    let errorMessage = response["error_message"] as? String ?? ""
+                    task.cancel(with: .normalClosure, reason: nil)
+                    session.invalidateAndCancel()
+                    throw SonioxStreamingSession.StreamingError.server("\(code) \(errorMessage)")
                 }
 
                 if let tokens = response["tokens"] as? [[String: Any]] {
@@ -530,6 +558,21 @@ final class SonioxStreamingSession: @unchecked Sendable {
             if case .balanceExhausted(_, let message) = self { return message }
             return nil
         }
+    }
+}
+
+/// Set once when the batch transcription's overall deadline passes (read after the socket is cancelled).
+private final class DeadlineFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+
+    func fire() {
+        lock.lock(); fired = true; lock.unlock()
+    }
+
+    var hasFired: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return fired
     }
 }
 

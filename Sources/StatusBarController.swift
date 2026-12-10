@@ -10,7 +10,15 @@ final class StatusBarController: NSObject {
     private let configManager = ConfigManager.shared
     private let soundManager = SoundManager.shared
 
-    private var streamingSession: SonioxStreamingSession?
+    private var streamingSession: TranscriptionStreamingSession?
+    /// Engine of the current recording (the setting may change while recording).
+    private var recordingEngine: STTEngine = .gemini
+    /// Language of the current recording (⌥L while recording must not change this recording's fallback).
+    private var recordingLanguage = "ko"
+    /// All log writes go through this serial queue so lines never interleave or overwrite each other.
+    private let logQueue = DispatchQueue(label: "com.anmen.malgeul.log")
+    /// API keys to redact from log lines; confined to `logQueue`.
+    private var logRedactionKeys: [String] = []
     private var transcriptionHistory: [String] = []
     private var cancellables = Set<AnyCancellable>()
     /// Soniox balance ran out; keeps 💸 in the menu bar until the next recording starts.
@@ -28,6 +36,11 @@ final class StatusBarController: NSObject {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusTitle()
+
+        refreshRedactionKeys()
+        if let saveError = configManager.lastSaveError {
+            log("config save failed at launch: \(saveError)")
+        }
 
         requestNotificationPermission()
         setupHotkeys()
@@ -182,6 +195,24 @@ final class StatusBarController: NSObject {
         langSettingItem.submenu = langMenu
         settingsMenu.addItem(langSettingItem)
 
+        // Transcription engine
+        let currentEngine = configManager.engine
+        let engineItem = NSMenuItem(title: "전사 엔진: \(currentEngine.displayName)", action: nil, keyEquivalent: "")
+        let engineMenu = NSMenu()
+        for engine in STTEngine.allCases {
+            let check = currentEngine == engine ? "✓ " : "   "
+            let item = NSMenuItem(
+                title: "\(check)\(engine.displayName)",
+                action: #selector(setEngine(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = engine.rawValue
+            engineMenu.addItem(item)
+        }
+        engineItem.submenu = engineMenu
+        settingsMenu.addItem(engineItem)
+
         // Sound feedback
         let soundItem = NSMenuItem(
             title: "사운드 피드백 [\(config.soundFeedback ? "✓" : " ")]",
@@ -254,16 +285,29 @@ final class StatusBarController: NSObject {
         }
     }
 
+    /// Opens the streaming session for the selected engine and returns the engine actually used:
+    /// without a Gemini API key the recording streams to Soniox instead (real-time transcript and
+    /// 402 💸 handling as with the Soniox engine).
+    private func makeStreamingSession(engine: STTEngine, language: String) -> (TranscriptionStreamingSession, STTEngine) {
+        if engine == .gemini {
+            if let geminiKey = configManager.resolvedGeminiApiKey() {
+                return (GeminiLiveSession(apiKey: geminiKey, language: language), .gemini)
+            }
+            log("gemini api key missing (config gemini_api_key / ~/.config/gemini_api_key) — streaming with Soniox instead")
+        }
+        return (SonioxStreamingSession(apiKey: configManager.config.sonioxApiKey, language: language), .soniox)
+    }
+
     private func startRecording() {
+        let language = configManager.config.language
+        refreshRedactionKeys()
         // Open the streaming session first; audio arriving before it connects is buffered
-        let session = SonioxStreamingSession(
-            apiKey: configManager.config.sonioxApiKey,
-            language: configManager.config.language
-        )
+        let (session, engine) = makeStreamingSession(engine: configManager.engine, language: language)
         // Hop to main so log writes don't interleave with the main-thread writer
         session.onLog = { [weak self] message in
             DispatchQueue.main.async { self?.log(message) }
         }
+        // Only the Soniox session reports failures while recording; Gemini keeps recording and falls back later
         session.onFailure = { [weak self, weak session] error in
             guard let self, let session,
                   self.streamingSession === session, self.audioRecorder.isRecording else { return }
@@ -291,9 +335,15 @@ final class StatusBarController: NSObject {
         audioRecorder.onAudioChunk = { [weak session] chunk in
             session?.append(chunk)
         }
+        beginRecording(engine: engine, language: language)
+    }
 
+    private func beginRecording(engine: STTEngine, language: String) {
         do {
             try audioRecorder.startRecording()
+            recordingEngine = engine
+            recordingLanguage = language
+            log("recording start engine=\(engine.rawValue)")
             recordingGeneration += 1
             balanceExhausted = false
             lastBalanceError = nil
@@ -339,7 +389,8 @@ final class StatusBarController: NSObject {
             body = "console.soniox.com에서 충전하거나 자동 충전(autopay)을 켜 주세요."
         }
         if let serverMessage = error.serverMessage, !serverMessage.isEmpty {
-            body += "\n\(String(serverMessage.prefix(120)))"
+            // Redact before truncating, so a key cut at the boundary can't leak its prefix
+            body += "\n\(String(redactAPIKeys(serverMessage, keys: currentAPIKeys()).prefix(120)))"
         }
         showNotification(title: title, body: body)
     }
@@ -351,7 +402,7 @@ final class StatusBarController: NSObject {
     }
 
     /// Detaches the audio callback and returns the current session (if any).
-    private func clearStreamingSession() -> SonioxStreamingSession? {
+    private func clearStreamingSession() -> TranscriptionStreamingSession? {
         audioRecorder.onAudioChunk = nil
         let session = streamingSession
         streamingSession = nil
@@ -369,7 +420,7 @@ final class StatusBarController: NSObject {
 
         guard !audioData.isEmpty else {
             // A 402 the session already recorded must still surface even though nothing is transcribed
-            let recorded = session?.cancelReturningFailure()
+            let recorded = session?.cancelReturningRecordedFailure()
             if let recorded, let exhausted = balanceExhaustedError(recorded) {
                 showBalanceExhausted(exhausted, generation: generation)
                 log("recording stopped empty: Soniox balance exhausted")
@@ -380,12 +431,14 @@ final class StatusBarController: NSObject {
         }
 
         let apiKey = configManager.config.sonioxApiKey
-        let language = configManager.config.language
+        let language = recordingLanguage
+        let engine = recordingEngine
 
         Task {
             await transcribeAndPaste(
                 audioData: audioData,
                 session: session,
+                engine: engine,
                 apiKey: apiKey,
                 language: language,
                 stopTime: stopTime,
@@ -407,7 +460,8 @@ final class StatusBarController: NSObject {
 
     private func transcribeAndPaste(
         audioData: Data,
-        session: SonioxStreamingSession?,
+        session: TranscriptionStreamingSession?,
+        engine: STTEngine,
         apiKey: String,
         language: String,
         stopTime: Date,
@@ -416,14 +470,17 @@ final class StatusBarController: NSObject {
         do {
             var text: String?
             var mode = "fallback"
+            // The engine that produced the text; the fallback is always the Soniox batch transcription
+            var producedBy = STTEngine.soniox
             if let session {
                 do {
                     text = try await session.finish()
                     mode = "streaming"
+                    producedBy = engine
                 } catch {
                     // No point retrying through the fallback when the account has no balance
                     if balanceExhaustedError(error) != nil { throw error }
-                    log("streaming failed, using fallback: \(error.localizedDescription)")
+                    log("streaming failed engine=\(engine.rawValue), using Soniox fallback: \(error.localizedDescription)")
                 }
             }
             if text == nil {
@@ -434,7 +491,7 @@ final class StatusBarController: NSObject {
                 )
             }
             let elapsedMs = Int(Date().timeIntervalSince(stopTime) * 1000)
-            log("transcribe ready mode=\(mode) elapsed=\(elapsedMs)ms audioBytes=\(audioData.count)")
+            log("transcribe ready mode=\(mode) engine=\(producedBy.rawValue) selected=\(engine.rawValue) elapsed=\(elapsedMs)ms audioBytes=\(audioData.count)")
 
             let trimmed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -486,7 +543,8 @@ final class StatusBarController: NSObject {
             }
             await MainActor.run {
                 soundManager.playError()
-                let message = String(error.localizedDescription.prefix(160))
+                // Redact before truncating, so a key cut at the boundary can't leak its prefix
+                let message = String(redactAPIKeys(error.localizedDescription, keys: currentAPIKeys()).prefix(160))
                 showNotification(title: "오류", body: message)
                 if generation == recordingGeneration { updateStatusTitle() }
                 buildMenu()
@@ -496,17 +554,32 @@ final class StatusBarController: NSObject {
 
     // MARK: - Log
 
+    /// Safe from any thread: lines are timestamped now and written in order on `logQueue`, API keys redacted.
     private func log(_ msg: String) {
-        let line = "[\(Date())] \(msg)\n"
-        let path = "/tmp/malgeul.log"
-        guard let data = line.data(using: .utf8) else { return }
-        if let handle = FileHandle(forWritingAtPath: path) {
-            handle.seekToEndOfFile()
-            handle.write(data)
-            handle.closeFile()
-        } else {
-            FileManager.default.createFile(atPath: path, contents: data)
+        let timestamp = Date()
+        logQueue.async { [self] in
+            let line = "[\(timestamp)] \(redactAPIKeys(msg, keys: logRedactionKeys))\n"
+            let path = "/tmp/malgeul.log"
+            guard let data = line.data(using: .utf8) else { return }
+            if let handle = FileHandle(forWritingAtPath: path) {
+                handle.seekToEndOfFile()
+                handle.write(data)
+                handle.closeFile()
+            } else {
+                FileManager.default.createFile(atPath: path, contents: data)
+            }
         }
+    }
+
+    /// Current Soniox and Gemini keys, for redacting log lines and notification bodies.
+    private func currentAPIKeys() -> [String] {
+        [configManager.config.sonioxApiKey, configManager.resolvedGeminiApiKey() ?? ""]
+    }
+
+    /// Snapshots the keys for `logQueue` (call on the main queue, where the config is read).
+    private func refreshRedactionKeys() {
+        let keys = currentAPIKeys()
+        logQueue.async { [self] in logRedactionKeys = keys }
     }
 
     // MARK: - Auto Paste (Cmd+V simulation)
@@ -573,6 +646,22 @@ final class StatusBarController: NSObject {
         showNotification(title: "음성 인식", body: "전사 언어: \(name)")
     }
 
+    @objc private func setEngine(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let engine = STTEngine(rawValue: raw) else { return }
+        let saved = configManager.update { $0.sttEngine = engine.rawValue }
+        buildMenu()
+        guard saved else {
+            log("config save failed (stt_engine=\(engine.rawValue)): \(configManager.lastSaveError ?? "-")")
+            showNotification(
+                title: "설정 저장 실패",
+                body: "전사 엔진을 \(engine.displayName)(으)로 바꿨지만 config.json에 저장하지 못했습니다. 앱을 다시 켜면 이전 설정으로 돌아갑니다."
+            )
+            return
+        }
+        // Applies from the next recording; a recording in progress keeps its engine
+        showNotification(title: "음성 인식", body: "전사 엔진: \(engine.displayName)")
+    }
+
     @objc private func copyHistoryItem(_ sender: NSMenuItem) {
         let index = sender.tag
         guard index < transcriptionHistory.count else { return }
@@ -592,7 +681,8 @@ final class StatusBarController: NSObject {
     private func showNotification(title: String, body: String) {
         let content = UNMutableNotificationContent()
         content.title = title
-        content.body = body
+        // Server messages (e.g. a 402 error_message) may echo a key back
+        content.body = redactAPIKeys(body, keys: currentAPIKeys())
         let request = UNNotificationRequest(
             identifier: UUID().uuidString,
             content: content,

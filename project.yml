@@ -18,7 +18,9 @@ targets:
     type: application
     platform: macOS
     sources:
-      - Sources
+      - path: Sources
+        excludes:
+          - "AGENTS.md"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.anmen.malgeul

@@ -27,7 +27,8 @@
 
 - macOS 14.0+ (Sonoma)
 - Apple Silicon 또는 Intel Mac
-- [Soniox](https://soniox.com/) API 키 (무료 플랜 사용 가능)
+- [Gemini](https://aistudio.google.com/) API 키 (기본 전사 엔진, `gemini-3.5-transcribe-live`)
+- [Soniox](https://soniox.com/) API 키 (Soniox 엔진 및 Gemini 실패 시 대체 전사용)
 
 ## 빌드
 
@@ -62,13 +63,16 @@ Xcode에서 `⌘R`로 빌드 & 실행하면 메뉴바에 🎤 아이콘이 나�
   "lang_hotkey": "alt+l",
   "language": "ko",
   "record_hotkey": "ctrl+alt",
-  "soniox_api_key": "YOUR_API_KEY",
+  "soniox_api_key": "YOUR_SONIOX_KEY",
+  "gemini_api_key": "",
   "sound_feedback": true,
-  "stt_engine": "soniox"
+  "stt_engine": "gemini"
 }
 ```
 
-`soniox_api_key`에 본인의 API 키를 넣어주세요.
+- `stt_engine`: 실시간 전사 엔진. `"gemini"`(기본) 또는 `"soniox"`. 메뉴바 > 환경설정 > 전사 엔진에서도 바꿀 수 있습니다 (다음 녹음부터 적용).
+- `gemini_api_key`: 비어 있으면 `~/.config/gemini_api_key` 파일 내용을 읽어 씁니다.
+- `soniox_api_key`: Soniox 엔진에 씁니다. Gemini 키가 없으면 Soniox 실시간 전사로 대신하고, Gemini 연결이 실패·지연되면 녹음한 오디오를 Soniox로 한 번에 전사합니다.
 
 ## 권한
 

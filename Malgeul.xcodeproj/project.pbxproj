@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		05AE0FC2682F5A5C138ED446 /* MalgeulApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E465BE97BEB4D8B9B73C4E09 /* MalgeulApp.swift */; };
+		62B5DDD9F2818F23D7AE7F4F /* TranscriptionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6891CE4F998CF1FB555574BF /* TranscriptionEngine.swift */; };
 		6EF96A5726A033B7E5D232AF /* SonioxService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B6C8FB1BA1E60CB474FE13E /* SonioxService.swift */; };
 		8B3607FC801DA9F29404D4B5 /* AudioRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E6A176F3ED68F424D93830D /* AudioRecorder.swift */; };
 		92A35400AE716CF38A77D5D4 /* HotkeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C99D89D2D53045F089FC702 /* HotkeyManager.swift */; };
@@ -15,6 +16,7 @@
 		D6A122DA6B29C1CF6C0E3258 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53318A453BC19CD33A7E2985 /* AppDelegate.swift */; };
 		DB1A91C1530B07BBFBE8EBA1 /* StatusBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4200B7225C34028C36EB19C1 /* StatusBarController.swift */; };
 		E0F677E9669931D4A2CDFD8A /* ConfigManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 656B59FA1A02614D973A9AC0 /* ConfigManager.swift */; };
+		E4D29489D0F6A1FDC996E9E8 /* GeminiLiveSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97732D0B3757C219C57B2F3C /* GeminiLiveSession.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -22,10 +24,12 @@
 		4200B7225C34028C36EB19C1 /* StatusBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarController.swift; sourceTree = "<group>"; };
 		53318A453BC19CD33A7E2985 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		656B59FA1A02614D973A9AC0 /* ConfigManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigManager.swift; sourceTree = "<group>"; };
+		6891CE4F998CF1FB555574BF /* TranscriptionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionEngine.swift; sourceTree = "<group>"; };
 		6C99D89D2D53045F089FC702 /* HotkeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotkeyManager.swift; sourceTree = "<group>"; };
 		73B08689AD18027BB13F2281 /* Malgeul.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Malgeul.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		7B6C8FB1BA1E60CB474FE13E /* SonioxService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SonioxService.swift; sourceTree = "<group>"; };
 		7C2D3AAE21E147882EDE743F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		97732D0B3757C219C57B2F3C /* GeminiLiveSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeminiLiveSession.swift; sourceTree = "<group>"; };
 		98377D3989649FF846588E65 /* Malgeul.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Malgeul.entitlements; sourceTree = "<group>"; };
 		D48413DA50F58B4A23F3C080 /* SoundManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoundManager.swift; sourceTree = "<group>"; };
 		E465BE97BEB4D8B9B73C4E09 /* MalgeulApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MalgeulApp.swift; sourceTree = "<group>"; };
@@ -46,6 +50,7 @@
 				53318A453BC19CD33A7E2985 /* AppDelegate.swift */,
 				0E6A176F3ED68F424D93830D /* AudioRecorder.swift */,
 				656B59FA1A02614D973A9AC0 /* ConfigManager.swift */,
+				97732D0B3757C219C57B2F3C /* GeminiLiveSession.swift */,
 				6C99D89D2D53045F089FC702 /* HotkeyManager.swift */,
 				7C2D3AAE21E147882EDE743F /* Info.plist */,
 				98377D3989649FF846588E65 /* Malgeul.entitlements */,
@@ -53,6 +58,7 @@
 				7B6C8FB1BA1E60CB474FE13E /* SonioxService.swift */,
 				D48413DA50F58B4A23F3C080 /* SoundManager.swift */,
 				4200B7225C34028C36EB19C1 /* StatusBarController.swift */,
+				6891CE4F998CF1FB555574BF /* TranscriptionEngine.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -93,9 +99,10 @@
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+				};
 			};
 			buildConfigurationList = E2E692C1EF2B39E59FD30743 /* Build configuration list for PBXProject "Malgeul" */;
-			compatibilityVersion = "Xcode 14.0";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -105,6 +112,7 @@
 			mainGroup = D7F73F609157AD130A22AD0D;
 			minimizedProjectReferenceProxies = 1;
 			preferredProjectObjectVersion = 77;
+			productRefGroup = 2E53FC18830E21B0B5CE6AF4 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -121,11 +129,13 @@
 				D6A122DA6B29C1CF6C0E3258 /* AppDelegate.swift in Sources */,
 				8B3607FC801DA9F29404D4B5 /* AudioRecorder.swift in Sources */,
 				E0F677E9669931D4A2CDFD8A /* ConfigManager.swift in Sources */,
+				E4D29489D0F6A1FDC996E9E8 /* GeminiLiveSession.swift in Sources */,
 				92A35400AE716CF38A77D5D4 /* HotkeyManager.swift in Sources */,
 				05AE0FC2682F5A5C138ED446 /* MalgeulApp.swift in Sources */,
 				6EF96A5726A033B7E5D232AF /* SonioxService.swift in Sources */,
 				C987C01F062F62FD0940F9AA /* SoundManager.swift in Sources */,
 				DB1A91C1530B07BBFBE8EBA1 /* StatusBarController.swift in Sources */,
+				62B5DDD9F2818F23D7AE7F4F /* TranscriptionEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
