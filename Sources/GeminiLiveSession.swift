@@ -22,11 +22,22 @@ import Foundation
 ///   (speech without its final text), so the Soniox batch fallback re-transcribes the whole recording.
 /// `finishTimeout` bounds everything.
 ///
-/// Failures never abort the recording (`onFailure` is not called): the failure is kept and thrown from
-/// `finish()`, and the controller falls back to the Soniox batch transcription of the whole recording.
+/// Failures never abort the recording. A failure while recording is reported once through `onFailure`
+/// (main queue) so the controller can switch the recording to a new Soniox streaming session that gets
+/// the whole recording replayed; the failure is also kept and thrown from `finish()`. A failure after
+/// `finish()` starts makes the controller fall back to the Soniox batch transcription (with progress).
+/// As a shadow session (Soniox is the primary engine and `gemini_shadow_until` is in the future) it gets
+/// the same audio, but its result or failure is only logged: no fallback, UI or effect on the transcript.
+/// A shadow session (`isShadow`) logs failures as a category only (never server message text, which may
+/// echo transcript or keys) and fails with `.backlog` instead of buffering more than ~30s of unsent audio.
 /// All mutable state is confined to `queue`; sends are issued one at a time to preserve order.
 final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSession {
     static let model = "gemini-3.5-transcribe-live"
+    /// google.rpc status names allowed into failure categories; any other server string is dropped.
+    private static let knownRPCStatuses: Set<String> = [
+        "INVALID_ARGUMENT", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "PERMISSION_DENIED",
+        "UNAUTHENTICATED", "INTERNAL", "CANCELLED", "FAILED_PRECONDITION", "ABORTED", "NOT_FOUND"
+    ]
     private let url = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
     private let chunkBytes = 3200 // ~100ms of 16kHz 16-bit mono
     private let finishTimeout: TimeInterval = 15
@@ -39,9 +50,13 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
 
     private let apiKey: String
     private let language: String
+    private let isShadow: Bool
+    /// Shadow only: unsent audio (~30s of 16kHz s16le) beyond which the session fails with `.backlog`.
+    private let maxShadowBacklogBytes = 960_000
     private let queue = DispatchQueue(label: "com.anmen.malgeul.gemini-stream")
 
-    /// Never called: a Gemini failure keeps recording and falls back after `finish()`.
+    /// Called once on the main queue for a failure before `finish()` (never for a shadow session).
+    /// Set before `start()`.
     var onFailure: ((Error) -> Void)?
     var onLog: ((String) -> Void)?
 
@@ -69,6 +84,10 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
     private var boundarySinceLastFinal = false
     private var transcript = ""
     private var failure: GeminiLiveError?
+    /// "recording" or "finishing": when `fail(_:)` recorded the failure (nil if cancelled or no failure).
+    private var failurePhase: String?
+    /// Failure category without server message text, e.g. "connection http=429 close=1008" (see `fail`).
+    private var failureCategory: String?
     private var continuation: CheckedContinuation<String, Error>?
     private var startTime: Date?
     private var finishTime: Date?
@@ -76,9 +95,10 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
     private var didLogFirstResponse = false
     private var idleToken = 0
 
-    init(apiKey: String, language: String) {
+    init(apiKey: String, language: String, isShadow: Bool = false) {
         self.apiKey = apiKey
         self.language = language
+        self.isShadow = isShadow
     }
 
     func start() {
@@ -137,6 +157,11 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
                 outbox.append((audioMessage(pendingAudio.prefix(chunkBytes)), chunkBytes))
                 pendingAudio = Data(pendingAudio.dropFirst(chunkBytes))
             }
+            // A stalled shadow (e.g. no setupComplete) must not grow memory for the whole recording
+            if isShadow, pendingAudio.count + outbox.reduce(0, { $0 + $1.pcmBytes }) > maxShadowBacklogBytes {
+                fail(.backlog)
+                return
+            }
             pumpSend()
         }
     }
@@ -183,6 +208,12 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
             cancelOnQueue()
             return recorded
         }
+    }
+
+    /// Phase ("recording"/"finishing") and category of the recorded failure, for the shadow summary line.
+    /// Neither contains server message text. Call off the session queue (e.g. after `finish()` returned).
+    func recordedFailureSummary() -> (phase: String?, category: String?) {
+        queue.sync { (failurePhase, failureCategory) }
     }
 
     // MARK: - Private (queue-confined)
@@ -262,12 +293,23 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
 
         if let error = response["error"] {
             let detail = describe(error)
-            fail(isQuotaError(detail) ? .quotaExceeded(detail) : .server(detail))
+            // Category-safe parts only: numeric code and a status from the fixed google.rpc list
+            var safeParts: [String] = []
+            if let object = error as? [String: Any] {
+                // Only HTTP-range codes: an arbitrary integer could echo transcript content (e.g. a phone number)
+                if let code = object["code"] as? Int, (100...599).contains(code) { safeParts.append("code=\(code)") }
+                if let status = object["status"] as? String, Self.knownRPCStatuses.contains(status) {
+                    safeParts.append("status=\(status)")
+                }
+            }
+            fail(isQuotaError(detail) ? .quotaExceeded(detail) : .server(detail),
+                 safeDetail: safeParts.isEmpty ? nil : safeParts.joined(separator: " "))
             return
         }
 
         if let goAway = response["goAway"] as? [String: Any] {
-            log("gemini goAway timeLeft=\(goAway["timeLeft"].map { "\($0)" } ?? "-")")
+            // `timeLeft` is server text: a shadow logs the event only
+            log(isShadow ? "gemini goAway" : "gemini goAway timeLeft=\(goAway["timeLeft"].map { "\($0)" } ?? "-")")
         }
 
         if !didLogFirstResponse, response["serverContent"] != nil {
@@ -392,28 +434,43 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
         parts.append("\(nsError.domain) \(nsError.code) \(nsError.localizedDescription)")
         let detail = redactAPIKeys(parts.joined(separator: " "), keys: [apiKey])
         let status = (task?.response as? HTTPURLResponse)?.statusCode
+        // Numbers and the error domain only (no close reason or description text)
+        var safeParts: [String] = []
+        if let status { safeParts.append("http=\(status)") }
+        if let task, task.closeCode != .invalid { safeParts.append("close=\(task.closeCode.rawValue)") }
+        safeParts.append("nserror=\(nsError.domain)/\(nsError.code)")
+        let safeDetail = safeParts.joined(separator: " ")
         if status == 429 || isQuotaError(detail) {
-            fail(.quotaExceeded(detail))
+            fail(.quotaExceeded(detail), safeDetail: safeDetail)
         } else {
-            fail(.connectionFailed(detail))
+            fail(.connectionFailed(detail), safeDetail: safeDetail)
         }
     }
 
-    private func fail(_ error: GeminiLiveError) {
+    /// `safeDetail`: numbers/identifiers without server message text, appended to the category.
+    private func fail(_ error: GeminiLiveError, safeDetail: String? = nil) {
         guard !isClosed, !isDone, failure == nil else { return }
         failure = error
         let phase = isFinishing ? "finishing" : "recording"
-        var line = "gemini stream failed after=\(elapsedString()) sentBytes=\(sentBytes) phase=\(phase) error=\(error.logDetail)"
+        failurePhase = phase
+        let category = [error.category, safeDetail].compactMap { $0 }.joined(separator: " ")
+        failureCategory = category
+        // A shadow logs the category only: server message text may echo transcript or escaped keys
+        let errorText = isShadow ? category : error.logDetail
+        var line = "gemini stream failed after=\(elapsedString()) sentBytes=\(sentBytes) phase=\(phase) error=\(errorText)"
         if case .quotaExceeded = error {
             line += " (Gemini 할당량/결제 한도 — aistudio.google.com에서 확인)"
         }
         log(line)
+        // While recording, the controller switches to Soniox right away; the failure is still kept for finish()
+        if !isFinishing, continuation == nil, !isShadow {
+            let callback = onFailure
+            DispatchQueue.main.async { callback?(error) }
+        }
         if let cont = continuation {
             continuation = nil
             cont.resume(throwing: error)
         }
-        // While recording, the failure is kept for finish(); recording continues and the audio
-        // is transcribed by the Soniox batch fallback afterwards.
         close()
     }
 
@@ -477,6 +534,8 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
         case incomplete
         case timeout
         case closed
+        /// Shadow only: too much unsent audio buffered (the connection stalled).
+        case backlog
 
         var errorDescription: String? {
             switch self {
@@ -486,6 +545,7 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
             case .incomplete: return "Gemini가 마지막 발화의 확정 전사를 보내지 않았습니다."
             case .timeout: return "Gemini 응답 시간이 초과되었습니다."
             case .closed: return "Gemini 세션이 종료되었습니다."
+            case .backlog: return "Gemini로 보내지 못한 오디오가 너무 많이 쌓였습니다."
             }
         }
 
@@ -497,6 +557,20 @@ final class GeminiLiveSession: @unchecked Sendable, TranscriptionStreamingSessio
             case .incomplete: return "incomplete (speech without final transcription)"
             case .timeout: return "timeout"
             case .closed: return "closed"
+            case .backlog: return "backlog"
+            }
+        }
+
+        /// Fixed category without any server text (shadow logging).
+        var category: String {
+            switch self {
+            case .connectionFailed: return "connection"
+            case .server: return "server"
+            case .quotaExceeded: return "quota"
+            case .incomplete: return "incomplete"
+            case .timeout: return "timeout"
+            case .closed: return "closed"
+            case .backlog: return "backlog"
             }
         }
     }

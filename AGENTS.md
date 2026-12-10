@@ -43,12 +43,13 @@ Python 전신 프로젝트 MySpeak(github.com/itsbluetic/myspeak)의 Swift 재�
 ### Common Patterns
 - 각 기능은 `final class` 단일 책임 매니저(Config/Hotkey/Audio/Soniox/Sound)로 분리, `StatusBarController`가 조율.
 - 한국어 UI 문자열, `CFBundleDevelopmentRegion = ko`.
+- 실시간 전사 중 연결이 끊겨도 녹음을 버리거나 "녹음 끝난 뒤 전체 재전사"로 녹음 길이만큼 기다리게 하지 않는다(재연결해 이어 보내고, 대기가 생기면 진행률을 보여 준다). 엔진 교체는 끊김 실측(로그) 근거가 있을 때만.
 
 ## Dependencies
 
 ### External
-- Gemini Live STT(기본 엔진) — `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`, 모델 `gemini-3.5-transcribe-live`, 키는 `x-goog-api-key` 헤더 (config `gemini_api_key` 또는 `~/.config/gemini_api_key`)
-- Soniox real-time STT — `wss://stt-rt.soniox.com/transcribe-websocket`, 모델 `stt-rt-v6`
+- Gemini Live STT(선택 엔진, 기본은 Soniox) — `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`, 모델 `gemini-3.5-transcribe-live`, 키는 `x-goog-api-key` 헤더 (config `gemini_api_key` 또는 `~/.config/gemini_api_key`)
+- Soniox real-time STT(기본 엔진) — `wss://stt-rt.soniox.com/transcribe-websocket`, 모델 `stt-rt-v6`
 - Apple 프레임워크: AppKit, SwiftUI, AVFoundation, CoreGraphics(CGEvent tap), UserNotifications
 - 빌드 도구: XcodeGen ≥ 2.35, Xcode 15+
 

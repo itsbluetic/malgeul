@@ -15,9 +15,11 @@ enum STTEngine: String, CaseIterable {
 
 /// One recording's streaming transcription, independent of the engine.
 /// `StatusBarController` drives it: `start()` → `append(_:)` while recording → `finish()` or `cancel()`.
-/// If streaming fails, the controller transcribes the recorded audio with the Soniox batch fallback.
+/// If streaming fails while recording, the controller keeps recording and reconnects with a new Soniox
+/// session that gets the whole recording replayed (a Soniox 402 aborts the recording instead). If it
+/// fails at `finish()` or no session is up at stop, the Soniox batch fallback transcribes the recording.
 protocol TranscriptionStreamingSession: AnyObject {
-    /// Called on the main queue when the session wants the recording aborted (Soniox only; Gemini keeps recording).
+    /// Called once on the main queue when the session fails while recording (before `finish()`).
     var onFailure: ((Error) -> Void)? { get set }
     /// Diagnostic log lines. Must never contain API keys.
     var onLog: ((String) -> Void)? { get set }

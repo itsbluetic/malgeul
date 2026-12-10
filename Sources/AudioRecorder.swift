@@ -23,6 +23,28 @@ final class AudioRecorder: ObservableObject {
         }
     }
 
+    /// Atomically hands everything recorded so far to `replay` and makes `handler` the chunk sink.
+    /// Both happen under the lock the tap holds while appending a chunk and reading the sink, so each
+    /// chunk is either in the replayed audio or delivered to `handler`, never both and never neither,
+    /// and `handler` only sees chunks recorded after the replay. `replay` runs under the lock: it must
+    /// only enqueue work (e.g. `SonioxStreamingSession.append`) and never touch this recorder.
+    /// Returns the number of bytes replayed.
+    @discardableResult
+    func switchChunkSink(replayingRecordedAudioTo replay: (Data) -> Void, handler: ((Data) -> Void)?) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        replay(audioData)
+        chunkHandler = handler
+        return audioData.count
+    }
+
+    /// Bytes recorded so far (16kHz mono s16le).
+    var recordedByteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return audioData.count
+    }
+
     func startRecording() throws {
         guard !isRecording else { return }
 
@@ -97,12 +119,7 @@ final class AudioRecorder: ObservableObject {
 
             if let channelData = convertedBuffer.int16ChannelData {
                 let byteCount = Int(convertedBuffer.frameLength) * MemoryLayout<Int16>.size
-                let bytes = Data(bytes: channelData[0], count: byteCount)
-                self.lock.lock()
-                self.audioData.append(bytes)
-                let handler = self.chunkHandler
-                self.lock.unlock()
-                handler?(bytes)
+                self.deliverConvertedChunk(Data(bytes: channelData[0], count: byteCount))
             }
         }
 
@@ -110,6 +127,16 @@ final class AudioRecorder: ObservableObject {
         try engine.start()
         audioEngine = engine
         isRecording = true
+    }
+
+    /// Tap thread: records a converted chunk and hands it to the current sink. Appending and reading the
+    /// sink share one lock section, which `switchChunkSink` relies on. Internal for the test harness.
+    func deliverConvertedChunk(_ bytes: Data) {
+        lock.lock()
+        audioData.append(bytes)
+        let handler = chunkHandler
+        lock.unlock()
+        handler?(bytes)
     }
 
     func stopRecording() -> Data {
@@ -153,4 +180,35 @@ final class AudioRecorder: ObservableObject {
             }
         }
     }
+}
+
+struct WAVTooLargeError: LocalizedError {
+    var errorDescription: String? { "녹음이 너무 길어 WAV 파일로 저장할 수 없습니다." }
+}
+
+/// A WAV file (RIFF, PCM) holding 16kHz mono s16le samples, as recorded by `AudioRecorder`.
+/// Throws for audio beyond the format's 4 GiB size fields (~37 hours).
+func wavFileData(pcm16kMono pcm: Data) throws -> Data {
+    guard pcm.count <= Int(UInt32.max) - 36 else { throw WAVTooLargeError() }
+    func le32(_ value: UInt32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+    func le16(_ value: UInt16) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+    let sampleRate: UInt32 = 16000
+    let channels: UInt16 = 1
+    let bitsPerSample: UInt16 = 16
+    let blockAlign = channels * bitsPerSample / 8
+    var data = Data()
+    data.append(contentsOf: Array("RIFF".utf8))
+    data.append(le32(UInt32(36 + pcm.count)))
+    data.append(contentsOf: Array("WAVEfmt ".utf8))
+    data.append(le32(16))
+    data.append(le16(1)) // PCM
+    data.append(le16(channels))
+    data.append(le32(sampleRate))
+    data.append(le32(sampleRate * UInt32(blockAlign)))
+    data.append(le16(blockAlign))
+    data.append(le16(bitsPerSample))
+    data.append(contentsOf: Array("data".utf8))
+    data.append(le32(UInt32(pcm.count)))
+    data.append(pcm)
+    return data
 }
