@@ -38,6 +38,7 @@ Python 전신 프로젝트 MySpeak(github.com/itsbluetic/myspeak)의 Swift 재�
   - 실행 후 메뉴바 아이콘 확인 → `⌃⌥` 녹음/전사/붙여넣기, `⌥L` 언어 전환, `Esc` 취소.
 - 마이크·접근성(손쉬운 사용) 권한이 필요. ad-hoc 서명으로 재빌드하면 권한이 풀리므로 `scripts/install.sh`(고정 인증서 서명) 사용.
 - 새 Mac에서 서명이 막히면: 인증서가 `CSSMERR_TP_NOT_TRUSTED`면 애플 WWDR G3 중간 인증서(`AppleWWDRCAG3.cer`)를 로그인 키체인에 import하고, SSH 등 확인 창을 못 띄우는 터미널에서 `errSecInternalComponent`면 사용자가 `security set-key-partition-list -S apple-tool:,apple:,codesign: -s -t private ~/Library/Keychains/login.keychain-db`를 실행(로그인 비밀번호 입력)한다. 손쉬운 사용은 앱 실행 후 켰다면 앱을 재시작해야 반영된다.
+- 맥미니에서 맥북에 설치할 때는 `ssh macbook ./scripts/install.sh`로 돌리면 서명이 `errSecInternalComponent`로 막힌다. 맥북 herdr의 pane에서 실행한다: `ssh macbook 'herdr pane list'`로 malgeul pane을 찾고, `herdr pane split <pane> --direction right`로 새 pane을 만든 뒤 `herdr pane run <새 pane> "cd ~/code/malgeul && git pull && ./scripts/install.sh; echo INSTALL_EXIT=\$?"`를 실행한다. 결과는 `herdr pane read <새 pane>`에서 `INSTALL_EXIT=0`으로 확인한다. 맥북 화면 쪽 세션에서 돌기 때문에 서명이 통과한다(2026-12-11 확인). SSH로 herdr를 부를 때는 `PATH`에 `~/.local/bin`을 넣는다.
 - 변경 이유는 `git log`(파일별 `git log -- <경로>`), 코드 밖 결정·조사·실험은 `docs/devlog.md`에서 찾는다.
 
 ### Common Patterns
